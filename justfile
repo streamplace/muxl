@@ -169,8 +169,8 @@ build-wasi-sign:
 
 # Signature benchmarks (bench/): raw primitives and per-GoP S2PA sign/verify/bytes
 # per algorithm, native and under wazero, plus Go host-callback primitives. CSV out.
-# Pin to one core for stable numbers, e.g. `taskset -c 2 just bench-sig`.
-bench-sig fixture="samples/fixtures/h264-opus-frag.mp4":
+# `cpu` pins measurements (not builds; podman fails under taskset), e.g. `just bench-sig 2`.
+bench-sig cpu="" fixture="samples/fixtures/h264-opus-frag.mp4":
     #!/usr/bin/env bash
     set -euo pipefail
     fx="$(realpath {{fixture}})"
@@ -179,14 +179,17 @@ bench-sig fixture="samples/fixtures/h264-opus-frag.mp4":
     {{docker}} run --rm -v "$(pwd)":/work -w /work/bench/sigbench \
         -e CARGO_HOME=/work/target/.docker-cargo muxl-wasi-build \
         cargo build --release -q --target wasm32-wasip1
+    (cd bench/go && go build -o ../sigbench/target/sigbench-go .)
+    pin=(); [ -n "{{cpu}}" ] && pin=(taskset -c "{{cpu}}")
     native=bench/sigbench/target/release/sigbench
-    wasm="$(pwd)/bench/sigbench/target/wasm32-wasip1/release/sigbench.wasm"
+    host=bench/sigbench/target/sigbench-go
+    wasm=bench/sigbench/target/wasm32-wasip1/release/sigbench.wasm
     quiet() { "$@" 2> >(grep -v '^signed segment' >&2); }
-    echo "# native raw"; $native raw
-    echo "# wasm raw"; (cd bench/go && go run . wasm "$wasm" "$(dirname "$fx")" raw)
-    echo "# native segment"; quiet $native segment "$fx"
-    echo "# wasm segment"; (cd bench/go && quiet go run . wasm "$wasm" "$(dirname "$fx")" segment "/fx/$(basename "$fx")")
-    echo "# go host"; (cd bench/go && go run . host)
+    echo "# native raw"; "${pin[@]}" $native raw
+    echo "# wasm raw"; "${pin[@]}" $host wasm "$wasm" "$(dirname "$fx")" raw
+    echo "# native segment"; quiet "${pin[@]}" $native segment "$fx"
+    echo "# wasm segment"; quiet "${pin[@]}" $host wasm "$wasm" "$(dirname "$fx")" segment "/fx/$(basename "$fx")"
+    echo "# go host"; "${pin[@]}" $host host
 
 # Build browser WASM library (with wasm-bindgen)
 build-wasm:

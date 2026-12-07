@@ -2773,7 +2773,7 @@ checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 [[package]]
 name = "s2pa"
 version = "0.1.0"
-source = "git+https://github.com/streamplace/c2pa-rs.git?rev=e15edc028e07858888761b717264b6148dcb696a#e15edc028e07858888761b717264b6148dcb696a"
+source = "git+https://github.com/streamplace/c2pa-rs.git?rev=1c1133a14e6715d4e5094bb9393f44848972744f#1c1133a14e6715d4e5094bb9393f44848972744f"
 dependencies = [
  "asn1-rs",
  "async-generic",

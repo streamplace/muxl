@@ -18,11 +18,11 @@ path = "src/main.rs"
 
 [dependencies]
 muxl-core = { path = "../.." }
-# Streamplace's SDK, published to crates.io as `s2pa` (the upstream C2PA SDK
-# plus ES256K signing, bare `.m4s` support, and DID/DRISL extensions). The
-# `c2pa` key keeps our source writing `use c2pa::…` via cargo's dependency
+# Streamplace's SDK `s2pa` (the upstream C2PA SDK plus ES256K signing, bare
+# `.m4s` support, DID/DRISL extensions, and ML-DSA on branch opus55/ml-dsa).
+# The `c2pa` key keeps our source writing `use c2pa::…` via cargo's dependency
 # rename.
-c2pa = { package = "s2pa", git = "https://github.com/streamplace/c2pa-rs.git", rev = "e15edc028e07858888761b717264b6148dcb696a", default-features = false, features = ["rust_native_crypto", "file_io"] }
+c2pa = { package = "s2pa", git = "https://github.com/streamplace/c2pa-rs.git", rev = "1c1133a14e6715d4e5094bb9393f44848972744f", default-features = false, features = ["rust_native_crypto", "file_io"] }
 mp4-atom = { git = "https://github.com/streamplace/mp4-atom.git", branch = "opus55/udta-name" }
 clap = { version = "4", features = ["derive"] }
 # ES256K signing is wired through CallbackSigner — c2pa-rs's

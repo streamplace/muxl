@@ -1,4 +1,5 @@
 /target
+/bench/sigbench/target
 output
 .claude
 examples/go-wasi/go-wasi

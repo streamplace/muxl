@@ -167,6 +167,27 @@ build-wasi-sign:
         cargo build --release --target wasm32-wasip1 -p muxl
     @echo "Built target/wasm32-wasip1/release/muxl.wasm"
 
+# Signature benchmarks (bench/): raw primitives and per-GoP S2PA sign/verify/bytes
+# per algorithm, native and under wazero, plus Go host-callback primitives. CSV out.
+# Pin to one core for stable numbers, e.g. `taskset -c 2 just bench-sig`.
+bench-sig fixture="samples/fixtures/h264-opus-frag.mp4":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    fx="$(realpath {{fixture}})"
+    (cd bench/sigbench && cargo build --release -q)
+    {{docker}} build -q -t muxl-wasi-build -f Dockerfile.wasm . >/dev/null
+    {{docker}} run --rm -v "$(pwd)":/work -w /work/bench/sigbench \
+        -e CARGO_HOME=/work/target/.docker-cargo muxl-wasi-build \
+        cargo build --release -q --target wasm32-wasip1
+    native=bench/sigbench/target/release/sigbench
+    wasm="$(pwd)/bench/sigbench/target/wasm32-wasip1/release/sigbench.wasm"
+    quiet() { "$@" 2> >(grep -v '^signed segment' >&2); }
+    echo "# native raw"; $native raw
+    echo "# wasm raw"; (cd bench/go && go run . wasm "$wasm" "$(dirname "$fx")" raw)
+    echo "# native segment"; quiet $native segment "$fx"
+    echo "# wasm segment"; (cd bench/go && quiet go run . wasm "$wasm" "$(dirname "$fx")" segment "/fx/$(basename "$fx")")
+    echo "# go host"; (cd bench/go && go run . host)
+
 # Build browser WASM library (with wasm-bindgen)
 build-wasm:
     cargo build --target wasm32-unknown-unknown --lib --features wasm --release

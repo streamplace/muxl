@@ -1,0 +1,29 @@
+[package]
+name = "sigbench"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# Own workspace: keeps the comparison-only crypto crates out of muxl's build.
+[workspace]
+
+[dependencies]
+muxl = { package = "muxl-core", path = "../.." }
+muxl_sign = { package = "muxl", path = "../../crates/muxl" }
+k256 = { version = "0.13.3", features = ["ecdsa", "pkcs8", "pem"] }
+p256 = { version = "0.13.2", features = ["ecdsa", "pkcs8", "pem"] }
+p384 = { version = "0.13.0", features = ["ecdsa", "pkcs8", "pem"] }
+p521 = { version = "0.13.3", features = ["ecdsa", "pkcs8", "pem"] }
+ecdsa = { version = "0.16.9", features = ["signing", "verifying"] }
+ed25519-dalek = { version = "2.1.1", features = ["rand_core", "pkcs8", "pem"] }
+rsa = { version = "0.9.7", features = ["sha2", "pem"] }
+sha2 = "0.10.6"
+rand = "0.8.5"
+ml-dsa = "0.1.2"
+slh-dsa = "0.2.0"
+fn-dsa = "0.4.0"
+der = { version = "0.7", features = ["alloc", "oid"] }
+spki = { version = "0.7", features = ["alloc"] }
+bs58 = "0.5"
+serde_cbor = "0.11"
+serde_json = "1"

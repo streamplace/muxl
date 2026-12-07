@@ -63,11 +63,11 @@ enum Command {
     /// manifest store.
     Inspect(InspectArgs),
 
-    /// Generate a fresh secp256k1 (ES256K) private key as PKCS#8 PEM.
+    /// Generate an ES256K or ML-DSA private key as PKCS#8 PEM.
     /// Pair with `gen-cert` to produce a signer for muxl.
     GenKey(GenKeyArgs),
     /// Generate an S2PA self-signed leaf certificate (X.509 v3) for an
-    /// existing secp256k1 PKCS#8 PEM private key. The cert's
+    /// existing ES256K or ML-DSA PKCS#8 PEM private key. The cert's
     /// `commonName` is the DID identifying the signer — defaults to the
     /// `did:key` of the embedded public key.
     GenCert(GenCertArgs),
@@ -265,6 +265,9 @@ struct GenKeyArgs {
     /// Path to write the PKCS#8 PEM private key. Use `-` for stdout.
     #[arg(long, value_name = "PATH")]
     out: PathBuf,
+    /// Key algorithm.
+    #[arg(long, value_enum, default_value_t = Alg::Es256K)]
+    alg: Alg,
 }
 
 #[derive(clap::Args)]
@@ -274,7 +277,7 @@ struct GenKeyArgs {
         .args(["key", "pubkey"])
 ))]
 struct GenCertArgs {
-    /// PKCS#8 PEM secp256k1 private key to self-sign with. Use `-` for stdin.
+    /// PKCS#8 PEM private key to self-sign with. Use `-` for stdin.
     /// Mutually exclusive with `--pubkey`.
     #[arg(long, value_name = "PATH")]
     key: Option<PathBuf>,
@@ -300,6 +303,9 @@ struct GenCertArgs {
     /// Path to write the PEM-encoded cert. Use `-` for stdout.
     #[arg(long, value_name = "PATH")]
     out: PathBuf,
+    /// Key algorithm. Host-signed certificate issuance supports ES256K only.
+    #[arg(long, value_enum, default_value_t = Alg::Es256K)]
+    alg: Alg,
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -313,6 +319,12 @@ enum Alg {
     Ps384,
     Ps512,
     Ed25519,
+    #[value(name = "mldsa44")]
+    MlDsa44,
+    #[value(name = "mldsa65")]
+    MlDsa65,
+    #[value(name = "mldsa87")]
+    MlDsa87,
 }
 
 impl From<Alg> for SigningAlg {
@@ -326,6 +338,9 @@ impl From<Alg> for SigningAlg {
             Alg::Ps384 => SigningAlg::Ps384,
             Alg::Ps512 => SigningAlg::Ps512,
             Alg::Ed25519 => SigningAlg::Ed25519,
+            Alg::MlDsa44 => SigningAlg::MlDsa44,
+            Alg::MlDsa65 => SigningAlg::MlDsa65,
+            Alg::MlDsa87 => SigningAlg::MlDsa87,
         }
     }
 }
@@ -421,18 +436,30 @@ fn cmd_verify() -> Result<()> {
 }
 
 fn cmd_gen_key(args: GenKeyArgs) -> Result<()> {
-    let key = cert::generate_key();
-    let pem = cert::key_to_pem(&key)?;
+    let (pem, did) = match args.alg {
+        Alg::Es256K => {
+            let key = cert::generate_key();
+            (cert::key_to_pem(&key)?, Some(cert::did_key_for(&key.public_key())))
+        }
+        Alg::MlDsa44 | Alg::MlDsa65 | Alg::MlDsa87 => (cert::generate_mldsa_key(args.alg.into())?, None),
+        _ => return Err(invalid_data("key generation supports es256k and mldsa44/65/87")),
+    };
     write_out(&args.out, pem.as_bytes())?;
     if args.out.as_os_str() != "-" {
-        let did = cert::did_key_for(&key.public_key());
-        eprintln!("wrote {} ({})", args.out.display(), did);
+        if let Some(did) = did {
+            eprintln!("wrote {} ({})", args.out.display(), did);
+        } else {
+            eprintln!("wrote {}", args.out.display());
+        }
     }
     Ok(())
 }
 
 fn cmd_gen_cert(args: GenCertArgs) -> Result<()> {
     let der = if let Some(pubkey_hex) = args.pubkey.as_deref() {
+        if !matches!(args.alg, Alg::Es256K) {
+            return Err(invalid_data("--pubkey certificate issuance supports es256k only"));
+        }
         // Host-signed path: issue a cert for an external secp256k1 key,
         // signing the TBSCertificate via the wasm host (e.g. a Livepeer
         // orchestrator's Ethereum keystore). The private key never enters
@@ -456,9 +483,17 @@ fn cmd_gen_cert(args: GenCertArgs) -> Result<()> {
         let key_pem = read_in(&key_path)?;
         let key_str = std::str::from_utf8(&key_pem)
             .map_err(|_| invalid_data("key file is not UTF-8 PEM"))?;
-        let key = k256::SecretKey::from_pkcs8_pem(key_str)
-            .map_err(|e| invalid_data(format!("parsing PKCS#8 PEM key: {e}")))?;
-        cert::generate_cert(&key, args.did.as_deref(), args.organization.as_deref())?
+        match args.alg {
+            Alg::Es256K => {
+                let key = k256::SecretKey::from_pkcs8_pem(key_str)
+                    .map_err(|e| invalid_data(format!("parsing PKCS#8 PEM key: {e}")))?;
+                cert::generate_cert(&key, args.did.as_deref(), args.organization.as_deref())?
+            },
+            Alg::MlDsa44 | Alg::MlDsa65 | Alg::MlDsa87 => cert::generate_mldsa_cert(
+                key_str, args.alg.into(), args.did.as_deref(), args.organization.as_deref(),
+            )?,
+            _ => return Err(invalid_data("certificate generation supports es256k and mldsa44/65/87")),
+        }
     };
 
     let pem = cert::cert_to_pem(&der);

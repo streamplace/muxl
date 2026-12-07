@@ -1,11 +1,11 @@
-//! ES256K (secp256k1) self-signed leaf cert generation for S2PA.
+//! Self-signed leaf cert generation for S2PA.
 //!
 //! See dasl.ing/s2pa.html for the spec. In short: an X.509 v3 self-signed
 //! certificate whose `commonName` is a DID identifying the signer (a
 //! `did:key` derived from the public key by default, or any caller-supplied
-//! DID for `did:plc` / `did:web` / etc.), with the secp256k1 public key in
-//! `subjectPublicKeyInfo`. The cert is *not* a chain anchor — it's an
-//! envelope for the public key that satisfies C2PA's cert profile check.
+//! DID for `did:plc` / `did:web` / etc.), with the signer's public key in
+//! `subjectPublicKeyInfo`. The cert is an envelope for the public key that
+//! satisfies C2PA's cert profile check, not a chain anchor.
 //!
 //! Verification of S2PA-signed assets does not chain to a CA; it confirms
 //! the signature against the embedded public key and, for non-`did:key`
@@ -41,6 +41,7 @@ use x509_cert::time::{Time, Validity};
 use x509_cert::{TbsCertificate, Version};
 
 use crate::error::{Error, Result};
+use crate::SigningAlg;
 
 /// `id-ecPublicKey` (RFC 5480) — used by the SPKI algorithm field.
 const OID_EC_PUBLIC_KEY: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.2.1");
@@ -53,6 +54,105 @@ const OID_ECDSA_WITH_SHA256: ObjectIdentifier =
 /// Multicodec code for secp256k1-pub (varint-encoded as two bytes:
 /// 0xe7 0x01).
 const MULTICODEC_SECP256K1_PUB: [u8; 2] = [0xe7, 0x01];
+
+fn mldsa_algorithm(alg: SigningAlg) -> Result<(ObjectIdentifier, u16)> {
+    match alg {
+        SigningAlg::MlDsa44 => Ok((ObjectIdentifier::new_unwrap("2.16.840.1.101.3.4.3.17"), 0x1210)),
+        SigningAlg::MlDsa65 => Ok((ObjectIdentifier::new_unwrap("2.16.840.1.101.3.4.3.18"), 0x1211)),
+        SigningAlg::MlDsa87 => Ok((ObjectIdentifier::new_unwrap("2.16.840.1.101.3.4.3.19"), 0x1212)),
+        _ => Err(cert_err_msg("expected an ML-DSA signing algorithm")),
+    }
+}
+
+/// Generate an ML-DSA key as RFC 9881 seed-only PKCS#8 PEM.
+pub fn generate_mldsa_key(alg: SigningAlg) -> Result<String> {
+    let (oid, _) = mldsa_algorithm(alg)?;
+    let mut seed = ml_dsa::Seed::default();
+    OsRng.fill_bytes(&mut seed);
+    match alg {
+        SigningAlg::MlDsa44 => mldsa_key_pem(&ml_dsa::SigningKey::<ml_dsa::MlDsa44>::from_seed(&seed), oid),
+        SigningAlg::MlDsa65 => mldsa_key_pem(&ml_dsa::SigningKey::<ml_dsa::MlDsa65>::from_seed(&seed), oid),
+        SigningAlg::MlDsa87 => mldsa_key_pem(&ml_dsa::SigningKey::<ml_dsa::MlDsa87>::from_seed(&seed), oid),
+        _ => unreachable!(),
+    }
+}
+
+fn mldsa_key_pem<P: ml_dsa::MlDsaParams>(
+    key: &ml_dsa::SigningKey<P>,
+    oid: ObjectIdentifier,
+) -> Result<String> {
+    let mut seed_der = [0u8; 34];
+    seed_der[..2].copy_from_slice(&[0x80, 32]);
+    seed_der[2..].copy_from_slice(key.as_seed());
+    let info = k256::pkcs8::PrivateKeyInfo::new(
+        spki::AlgorithmIdentifierRef { oid, parameters: None },
+        &seed_der,
+    );
+    Ok(pem_block("PRIVATE KEY", &info.to_der().map_err(cert_err)?))
+}
+
+/// Self-sign an ML-DSA S2PA leaf from seed-only PKCS#8 PEM, rejecting mismatched algorithms.
+pub fn generate_mldsa_cert(
+    private_key_pem: &str,
+    alg: SigningAlg,
+    did: Option<&str>,
+    organization: Option<&str>,
+) -> Result<Vec<u8>> {
+    use ml_dsa::pkcs8::DecodePrivateKey;
+    let (oid, codec) = mldsa_algorithm(alg)?;
+    let (label, document) = k256::pkcs8::SecretDocument::from_pem(private_key_pem).map_err(cert_err)?;
+    if label != "PRIVATE KEY" {
+        return Err(cert_err_msg("expected a PRIVATE KEY PEM block"));
+    }
+    macro_rules! issue {
+        ($params:ty) => {{
+            let key = ml_dsa::SigningKey::<$params>::from_pkcs8_der(document.as_bytes()).map_err(cert_err)?;
+            mldsa_cert(&key, oid, codec, did, organization)
+        }};
+    }
+    match alg {
+        SigningAlg::MlDsa44 => issue!(ml_dsa::MlDsa44),
+        SigningAlg::MlDsa65 => issue!(ml_dsa::MlDsa65),
+        SigningAlg::MlDsa87 => issue!(ml_dsa::MlDsa87),
+        _ => unreachable!(),
+    }
+}
+
+fn mldsa_cert<P: ml_dsa::MlDsaParams>(
+    key: &ml_dsa::SigningKey<P>,
+    oid: ObjectIdentifier,
+    codec: u16,
+    did: Option<&str>,
+    organization: Option<&str>,
+) -> Result<Vec<u8>> {
+    use ml_dsa::Signer;
+    let public_key = key.as_ref().encode();
+    let did_owned;
+    let did = match did {
+        Some(did) => did,
+        None => {
+            let mut payload = Vec::with_capacity(2 + public_key.len());
+            payload.extend_from_slice(&[((codec & 0x7f) as u8) | 0x80, (codec >> 7) as u8]);
+            payload.extend_from_slice(&public_key);
+            did_owned = format!("did:key:z{}", base58btc_encode(&payload));
+            &did_owned
+        }
+    };
+    let algorithm = AlgorithmIdentifier { oid, parameters: None };
+    generate_cert_for_spki(
+        SubjectPublicKeyInfoOwned {
+            algorithm: algorithm.clone(),
+            subject_public_key: BitString::from_bytes(&public_key).map_err(cert_err)?,
+        },
+        algorithm,
+        did,
+        organization,
+        |tbs| {
+            let signature: ml_dsa::Signature<P> = key.sign(tbs);
+            Ok(signature.encode().to_vec())
+        },
+    )
+}
 
 /// Generate a fresh secp256k1 signing key.
 pub fn generate_key() -> SecretKey {
@@ -91,15 +191,25 @@ pub fn generate_cert(
     organization: Option<&str>,
 ) -> Result<Vec<u8>> {
     let public_key = private_key.public_key();
-    let tbs = build_tbs(&public_key, did, organization)?;
-
-    // Sign the TBSCertificate with the secp256k1 private key (ECDSA-SHA256).
-    // k256's `Signer` impl hashes internally with SHA-256 and produces a
-    // fixed-length (r || s) signature; X.509 wants the ASN.1 DER form.
-    let tbs_der = tbs.to_der().map_err(cert_err)?;
+    let did_owned;
+    let did = match did {
+        Some(did) => did,
+        None => {
+            did_owned = did_key_for(&public_key);
+            &did_owned
+        }
+    };
     let signing_key = SigningKey::from(private_key);
-    let signature: k256::ecdsa::Signature = signing_key.sign(&tbs_der);
-    assemble_cert(tbs, signature.to_der().as_bytes())
+    generate_cert_for_spki(
+        secp256k1_spki(&public_key)?,
+        AlgorithmIdentifier { oid: OID_ECDSA_WITH_SHA256, parameters: None },
+        did,
+        organization,
+        |tbs| {
+            let signature: k256::ecdsa::Signature = signing_key.sign(tbs);
+            Ok(signature.to_der().as_bytes().to_vec())
+        },
+    )
 }
 
 /// Generate an S2PA leaf certificate for `public_key_uncompressed` (65-byte
@@ -124,30 +234,58 @@ where
 {
     let public_key = k256::PublicKey::from_sec1_bytes(public_key_uncompressed)
         .map_err(|e| cert_err_msg(format!("bad secp256k1 public key: {e}")))?;
-    let tbs = build_tbs(&public_key, did, organization)?;
-    let tbs_der = tbs.to_der().map_err(cert_err)?;
-    let signature_der = raw_rs_to_der(&sign_tbs(&tbs_der)?)?;
-    assemble_cert(tbs, &signature_der)
-}
-
-/// Build the TBSCertificate for an S2PA leaf cert over `public_key`. Shared by
-/// the in-process [`generate_cert`] and the host-signed
-/// [`generate_cert_with_signer`].
-fn build_tbs(
-    public_key: &k256::PublicKey,
-    did: Option<&str>,
-    organization: Option<&str>,
-) -> Result<TbsCertificate> {
-    let did_owned: String;
-    let did_str: &str = match did {
-        Some(s) => s,
+    let did_owned;
+    let did = match did {
+        Some(did) => did,
         None => {
-            did_owned = did_key_for(public_key);
+            did_owned = did_key_for(&public_key);
             &did_owned
         }
     };
+    generate_cert_for_spki(
+        secp256k1_spki(&public_key)?,
+        AlgorithmIdentifier { oid: OID_ECDSA_WITH_SHA256, parameters: None },
+        did,
+        organization,
+        |tbs| raw_rs_to_der(&sign_tbs(tbs)?),
+    )
+}
 
-    let mut dn = format!("CN={}", escape_dn_value(did_str));
+fn secp256k1_spki(public_key: &k256::PublicKey) -> Result<SubjectPublicKeyInfoOwned> {
+    Ok(SubjectPublicKeyInfoOwned {
+        algorithm: AlgorithmIdentifier {
+            oid: OID_EC_PUBLIC_KEY,
+            parameters: Some(der::Any::from(&OID_SECP256K1)),
+        },
+        subject_public_key: BitString::from_bytes(public_key.to_encoded_point(false).as_bytes())
+            .map_err(cert_err)?,
+    })
+}
+
+/// Issue an S2PA leaf for any SPKI; `sign_tbs` returns X.509 signatureValue bytes
+/// over the supplied TBS DER (DER ECDSA, raw EdDSA/ML-DSA/RSA).
+pub fn generate_cert_for_spki<F>(
+    spki: SubjectPublicKeyInfoOwned,
+    signature_algorithm: AlgorithmIdentifier<der::Any>,
+    did: &str,
+    organization: Option<&str>,
+    sign_tbs: F,
+) -> Result<Vec<u8>>
+where
+    F: FnOnce(&[u8]) -> Result<Vec<u8>>,
+{
+    let tbs = build_tbs(spki, signature_algorithm, did, organization)?;
+    let signature = sign_tbs(&tbs.to_der().map_err(cert_err)?)?;
+    assemble_cert(tbs, &signature)
+}
+
+fn build_tbs(
+    spki: SubjectPublicKeyInfoOwned,
+    signature_algorithm: AlgorithmIdentifier<der::Any>,
+    did: &str,
+    organization: Option<&str>,
+) -> Result<TbsCertificate> {
+    let mut dn = format!("CN={}", escape_dn_value(did));
     if let Some(o) = organization {
         dn.push_str(",O=");
         dn.push_str(&escape_dn_value(o));
@@ -155,23 +293,8 @@ fn build_tbs(
     let subject: Name = dn.parse().map_err(cert_err)?;
     let issuer = subject.clone();
 
-    // SPKI: id-ecPublicKey + named curve secp256k1, public key in
-    // uncompressed SEC1 (0x04 || X || Y, 65 bytes). Matches the form
-    // Streamplace's Go generator uses.
-    let uncompressed = public_key.to_encoded_point(false);
-    let spki = SubjectPublicKeyInfoOwned {
-        algorithm: AlgorithmIdentifier {
-            oid: OID_EC_PUBLIC_KEY,
-            parameters: Some(der::Any::from(&OID_SECP256K1)),
-        },
-        subject_public_key: BitString::from_bytes(uncompressed.as_bytes())
-            .map_err(cert_err)?,
-    };
-
-    // SHA-1 of the uncompressed public key bytes — RFC 5280's "method 1"
-    // for the SubjectKeyIdentifier. Same value for AuthorityKeyIdentifier
-    // since the cert is self-issued.
-    let key_id_bytes = Sha1::digest(uncompressed.as_bytes()).to_vec();
+    // RFC 5280 method 1 hashes the subjectPublicKey BIT STRING contents.
+    let key_id_bytes = Sha1::digest(spki.subject_public_key.raw_bytes()).to_vec();
     let key_id = OctetString::new(key_id_bytes.clone()).map_err(cert_err)?;
 
     // Extensions. Order chosen to be stable and conventional, not
@@ -243,10 +366,7 @@ fn build_tbs(
     Ok(TbsCertificate {
         version: Version::V3,
         serial_number: serial,
-        signature: AlgorithmIdentifier {
-            oid: OID_ECDSA_WITH_SHA256,
-            parameters: None,
-        },
+        signature: signature_algorithm,
         issuer,
         validity,
         subject,
@@ -257,16 +377,12 @@ fn build_tbs(
     })
 }
 
-/// Assemble a [`Certificate`] from a built TBS and its DER-encoded ECDSA
-/// signature; returns the DER cert bytes.
-fn assemble_cert(tbs: TbsCertificate, signature_der: &[u8]) -> Result<Vec<u8>> {
+/// Assemble a certificate using the TBS signature algorithm.
+fn assemble_cert(tbs: TbsCertificate, signature_bytes: &[u8]) -> Result<Vec<u8>> {
     let cert = Certificate {
+        signature_algorithm: tbs.signature.clone(),
         tbs_certificate: tbs,
-        signature_algorithm: AlgorithmIdentifier {
-            oid: OID_ECDSA_WITH_SHA256,
-            parameters: None,
-        },
-        signature: BitString::from_bytes(signature_der).map_err(cert_err)?,
+        signature: BitString::from_bytes(signature_bytes).map_err(cert_err)?,
     };
     cert.to_der().map_err(cert_err)
 }

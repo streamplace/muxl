@@ -77,7 +77,7 @@ pub(crate) fn init_default_settings() {
 ///   default in WASM hosts that pass the streamer's key into the sandbox.
 /// - [`SignBackend::Host`] — delegate signing to the embedding host via
 ///   the `streamplace.host_sign` wasm import. The private key never enters
-///   the wasm sandbox; the host does the ECDSA work and returns raw r||s.
+///   the wasm sandbox; the host returns the algorithm's raw signature bytes.
 ///   Required for hardware-backed signers (PKCS#11, TPM, EIP-712 wallets,
 ///   etc.) where the key is not extractable as PEM. Only usable when
 ///   compiled for `target_family = "wasm"`; native builds can construct
@@ -259,10 +259,8 @@ unsafe fn host_get_manifest(_: u32, _: u32, _: u32) -> u32 {
     u32::MAX
 }
 
-/// Pre-allocated buffer for the host's signature. Sized for the largest
-/// algorithm we expect (PS512 over RSA-4096 ≈ 512 bytes); ECDSA r||s for
-/// ES256/ES256K/ES384/ES512 fits comfortably under this.
-const HOST_SIG_BUF_LEN: usize = 1024;
+/// Host signature buffer, including ML-DSA-87's 4627-byte signatures.
+const HOST_SIG_BUF_LEN: usize = 8192;
 
 pub(crate) fn host_sign_callback(data: &[u8], _alg: SigningAlg) -> std::result::Result<Vec<u8>, String> {
     let mut buf = vec![0u8; HOST_SIG_BUF_LEN];

@@ -22,12 +22,13 @@ muxl-core = { path = "../.." }
 # plus ES256K signing, bare `.m4s` support, and DID/DRISL extensions). The
 # `c2pa` key keeps our source writing `use c2pa::…` via cargo's dependency
 # rename.
-c2pa = { package = "s2pa", version = "0.1.0", default-features = false, features = ["rust_native_crypto", "file_io"] }
+c2pa = { package = "s2pa", git = "https://github.com/streamplace/c2pa-rs.git", rev = "e15edc028e07858888761b717264b6148dcb696a", default-features = false, features = ["rust_native_crypto", "file_io"] }
 mp4-atom = { git = "https://github.com/streamplace/mp4-atom.git", branch = "opus55/udta-name" }
 clap = { version = "4", features = ["derive"] }
 # ES256K signing is wired through CallbackSigner — c2pa-rs's
 # rust_native_crypto path validates ES256K but doesn't sign with it.
 k256 = { version = "0.13", features = ["ecdsa", "pkcs8", "pem"] }
+ml-dsa = { version = "0.1.2", default-features = false, features = ["alloc", "pkcs8", "zeroize"] }
 # S2PA leaf cert generation. `der`/`spki`/`const-oid` are already in our
 # tree transitively via k256; `x509-cert` is one new pure-rust crate that
 # pins to the same version line and gives us a typed X.509 builder.

@@ -2,6 +2,7 @@ package muxl
 
 import (
 	"crypto"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/asn1"
@@ -16,14 +17,30 @@ import (
 // SHA-256-family algs — ECDSA P-256/secp256k1, RSA PS256), calls the signer,
 // and converts ECDSA DER output to the fixed-width r‖s C2PA expects. byteLen is
 // the curve's coordinate size: 32 for ES256/ES256K, 48 for ES384, 66 for
-// ES512. For RSA-PSS algs byteLen is ignored and the signer output passes
-// through.
+// ES512. For RSA-PSS and ML-DSA byteLen is ignored. ML-DSA signs the message
+// directly with empty context, deterministically for an in-memory private key.
 //
 // The signer can be a software ecdsa.PrivateKey, a PKCS#11 device, an Ethereum
 // keystore wrapper, etc. — anything implementing [crypto.Signer]. For a
 // secp256k1 Ethereum key whose signer returns the 65-byte r‖s‖v recoverable
 // form rather than DER, use [RawSignerToCallback] instead.
 func SignerToCallback(signer crypto.Signer, byteLen int) func([]byte) ([]byte, error) {
+	if _, ok := signer.Public().(*mldsa.PublicKey); ok {
+		return func(data []byte) ([]byte, error) {
+			opts := &mldsa.Options{}
+			var sig []byte
+			var err error
+			if key, ok := signer.(*mldsa.PrivateKey); ok {
+				sig, err = key.SignDeterministic(data, opts)
+			} else {
+				sig, err = signer.Sign(rand.Reader, data, opts)
+			}
+			if err != nil {
+				return nil, fmt.Errorf("muxl host sign: %w", err)
+			}
+			return sig, nil
+		}
+	}
 	return func(data []byte) ([]byte, error) {
 		digest := sha256.Sum256(data)
 		sig, err := signer.Sign(rand.Reader, digest[:], crypto.SHA256)

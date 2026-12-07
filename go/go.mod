@@ -1,6 +1,6 @@
 module github.com/streamplace/muxl/go
 
-go 1.25
+go 1.27
 
 require (
 	github.com/hyphacoop/go-dasl v0.8.0

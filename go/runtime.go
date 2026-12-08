@@ -201,9 +201,9 @@ func (e *WASMEngine) runWith(
 		cfg = cfg.WithFSConfig(fsCfg)
 	}
 
+	var stdinReader *io.PipeReader
 	var stdinWriter *io.PipeWriter
 	if input != nil {
-		var stdinReader *io.PipeReader
 		stdinReader, stdinWriter = io.Pipe()
 		cfg = cfg.WithStdin(stdinReader)
 	}
@@ -242,6 +242,10 @@ func (e *WASMEngine) runWith(
 		if stdoutWriter != nil {
 			stdoutWriter.Close()
 		}
+		// Stops the input copy when the wasm exits without reading all of it.
+		if stdinReader != nil {
+			stdinReader.Close()
+		}
 		errCh <- err
 	}()
 
@@ -255,13 +259,32 @@ func (e *WASMEngine) runWith(
 		}()
 	}
 
-	if parse {
-		if err := parseEvents(ctx, stdoutReader, initCh, segCh, eventCh); err != nil {
-			return fmt.Errorf("muxl: parsing events: %w", err)
+	// Cancelling ctx fails the wasm's blocked stdin/stdout I/O so the call returns.
+	stop := context.AfterFunc(ctx, func() {
+		if stdinReader != nil {
+			stdinReader.Close()
 		}
+		if stdoutReader != nil {
+			stdoutReader.Close()
+		}
+	})
+	defer stop()
+
+	var parseErr error
+	if parse {
+		parseErr = parseEvents(ctx, stdoutReader, initCh, segCh, eventCh)
+		// Once parsing stops, the wasm's remaining writes must fail rather than block.
+		stdoutReader.Close()
 	}
 
-	if wasmErr := <-errCh; wasmErr != nil {
+	wasmErr := <-errCh
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("muxl: %w", err)
+	}
+	if parseErr != nil {
+		return fmt.Errorf("muxl: parsing events: %w", parseErr)
+	}
+	if wasmErr != nil {
 		return fmt.Errorf("muxl: wasm execution: %w", wasmErr)
 	}
 	return nil

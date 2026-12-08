@@ -28,13 +28,20 @@ func requireCancelled(t *testing.T, errCh <-chan error) {
 // though the wasm still has output to write.
 func TestCancelWithEventsUnread(t *testing.T) {
 	eng := newEngine(t)
+	frag := readFile(t, fixtureFmp4)
 	ctx, cancel := context.WithCancel(context.Background())
 	events := make(chan *muxl.Event)
 	errCh := make(chan error, 1)
 	go func() {
-		errCh <- eng.SegmentEvents(ctx, bytes.NewReader(readFile(t, fixtureFmp4)), events)
+		errCh <- eng.SegmentEvents(ctx, bytes.NewReader(frag), events)
 	}()
-	<-events
+	select {
+	case <-events:
+	case err := <-errCh:
+		t.Fatalf("returned before its first event: %v", err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("no event arrived")
+	}
 	cancel()
 	requireCancelled(t, errCh)
 }
@@ -42,6 +49,7 @@ func TestCancelWithEventsUnread(t *testing.T) {
 // Cancelling must also free a call waiting on input that never arrives.
 func TestCancelWithInputStalled(t *testing.T) {
 	eng := newEngine(t)
+	prefix := readFile(t, fixtureFmp4)[:1024]
 	ctx, cancel := context.WithCancel(context.Background())
 	pr, pw := io.Pipe()
 	t.Cleanup(func() { pw.Close() })
@@ -50,8 +58,20 @@ func TestCancelWithInputStalled(t *testing.T) {
 		errCh <- eng.SegmentEvents(ctx, pr, make(chan *muxl.Event))
 	}()
 	// The prefix is taken off the pipe, then the wasm waits for the rest.
-	if _, err := pw.Write(readFile(t, fixtureFmp4)[:1024]); err != nil {
-		t.Fatal(err)
+	wrote := make(chan error, 1)
+	go func() {
+		_, err := pw.Write(prefix)
+		wrote <- err
+	}()
+	select {
+	case err := <-wrote:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case err := <-errCh:
+		t.Fatalf("returned before reading its input: %v", err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("input was never read")
 	}
 	cancel()
 	requireCancelled(t, errCh)
